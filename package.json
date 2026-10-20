@@ -1,0 +1,19 @@
+{
+  "name": "truecaller-service",
+  "version": "1.0.0",
+  "description": "Standalone Express microservice for Truecaller phone lookups",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "login": "node login.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "playwright": "^1.44.0"
+  }
+}

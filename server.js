@@ -1,0 +1,205 @@
+// server.js — Express microservice entry point for phone lookups.
+//
+// Endpoints:
+//   POST /lookup/:source   — Perform a phone number lookup
+//   GET  /health           — Health check (no auth required)
+//
+// Start:  node server.js
+// Login:  node login.js
+
+import "dotenv/config";
+
+import express from "express";
+import { createRequire } from "module";
+import { existsSync } from "fs";
+import { join, dirname } from "path";
+import { fileURLToPath } from "url";
+
+import { getProvider } from "./providers/index.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname  = dirname(__filename);
+
+// ─── Config ──────────────────────────────────────────────────────────────────
+const SERVICE_API_KEY      = process.env.SERVICE_API_KEY;
+const HOST                 = process.env.HOST ?? "127.0.0.1";
+const PORT                 = parseInt(process.env.PORT ?? "3000", 10);
+const MIN_INTERVAL_SECONDS = parseInt(process.env.MIN_INTERVAL_SECONDS ?? "60", 10);
+const DAILY_CAP            = parseInt(process.env.DAILY_CAP ?? "10", 10);
+const REQUEST_TIMEOUT_MS   = 60_000;
+
+const STORAGE_STATE = join(__dirname, ".secrets", "storageState.json");
+
+if (!SERVICE_API_KEY) {
+  console.error("❌ SERVICE_API_KEY env var is required. Copy .env.example → .env and fill it in.");
+  process.exit(1);
+}
+
+// ─── Rate-limiter state ───────────────────────────────────────────────────────
+let lastLookupAt   = null;   // Date | null
+let lookupsToday   = 0;
+let todayDateStr   = utcDateStr();
+let lookupInFlight = false;
+
+function utcDateStr() {
+  return new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
+}
+
+function refreshDailyCounterIfNeeded() {
+  const today = utcDateStr();
+  if (today !== todayDateStr) {
+    todayDateStr = today;
+    lookupsToday = 0;
+  }
+}
+
+// ─── Phone sanitiser ─────────────────────────────────────────────────────────
+function sanitisePhone(raw) {
+  if (typeof raw !== "string") return null;
+  // Strip +91 country code prefix, spaces, dashes
+  const cleaned = raw.replace(/^\+91/, "").replace(/[\s\-]/g, "");
+  return /^\d{10}$/.test(cleaned) ? cleaned : null;
+}
+
+function maskPhone(phone) {
+  if (phone && phone.length >= 4) return `+91 ******${phone.slice(-4)}`;
+  return "+91 ******";
+}
+
+// ─── Standard response shape ──────────────────────────────────────────────────
+function buildResponse(source, result) {
+  return {
+    source,
+    status:     result.status,
+    data:       result.data   ?? { name: null, carrier: null, address: null, email: null },
+    evidence:   result.evidence ?? null,
+    searchedAt: new Date().toISOString(),
+    message:    result.message ?? null,
+  };
+}
+
+// HTTP status codes mapped from lookup status
+const HTTP_STATUS = {
+  FOUND:           200,
+  NOT_FOUND:       200,
+  SESSION_EXPIRED: 503,
+  BLOCKED:         503,
+  ERROR:           500,
+};
+
+// ─── Express app ─────────────────────────────────────────────────────────────
+const app = express();
+app.use(express.json());
+
+// ── GET /health ───────────────────────────────────────────────────────────────
+app.get("/health", (_req, res) => {
+  refreshDailyCounterIfNeeded();
+  res.json({
+    sessionPresent: existsSync(STORAGE_STATE),
+    lookupsToday,
+  });
+});
+
+// ── POST /lookup/:source ───────────────────────────────────────────────────────
+app.post("/lookup/:source", async (req, res) => {
+  // ── Auth ──────────────────────────────────────────────────────────────────
+  const apiKey = req.headers["x-api-key"];
+  if (!apiKey || apiKey !== SERVICE_API_KEY) {
+    return res.status(401).json({ error: "Unauthorized: invalid or missing x-api-key header." });
+  }
+
+  // ── Provider lookup ───────────────────────────────────────────────────────
+  const source   = req.params.source;
+  const provider = getProvider(source);
+  if (!provider) {
+    return res.status(404).json({ error: `Unknown source: "${source}". Available: truecaller` });
+  }
+
+  // ── Body validation ───────────────────────────────────────────────────────
+  const { phone: rawPhone, consentVerified } = req.body ?? {};
+
+  if (consentVerified !== true) {
+    return res.status(403).json({ error: "consentVerified must be true." });
+  }
+
+  const phone = sanitisePhone(rawPhone);
+  if (!phone) {
+    return res.status(400).json({
+      error:
+        "phone must be a 10-digit Indian mobile number (optionally prefixed with +91). " +
+        "Spaces and dashes are stripped automatically.",
+    });
+  }
+
+  // ── Concurrency guard (one at a time) ─────────────────────────────────────
+  if (lookupInFlight) {
+    return res.status(429).json({ error: "A lookup is already in progress. Try again shortly." });
+  }
+
+  // ── Interval guard ────────────────────────────────────────────────────────
+  if (lastLookupAt) {
+    const elapsedMs  = Date.now() - lastLookupAt.getTime();
+    const requiredMs = MIN_INTERVAL_SECONDS * 1000;
+    if (elapsedMs < requiredMs) {
+      const retryAfter = Math.ceil((requiredMs - elapsedMs) / 1000);
+      res.setHeader("Retry-After", retryAfter);
+      return res.status(429).json({
+        error: `Rate limited. Wait ${retryAfter}s before next lookup (MIN_INTERVAL_SECONDS=${MIN_INTERVAL_SECONDS}).`,
+      });
+    }
+  }
+
+  // ── Daily cap ─────────────────────────────────────────────────────────────
+  refreshDailyCounterIfNeeded();
+  if (lookupsToday >= DAILY_CAP) {
+    return res.status(429).json({
+      error: `Daily cap of ${DAILY_CAP} lookups reached. Resets at UTC midnight.`,
+    });
+  }
+
+  // ── Execute lookup ────────────────────────────────────────────────────────
+  lookupInFlight = true;
+  lastLookupAt   = new Date();
+  lookupsToday  += 1;
+
+  const masked = maskPhone(phone);
+  console.info(`[server] ${source} lookup for ${masked}`);
+
+  // 60-second request timeout
+  const timeoutId = setTimeout(() => {
+    if (!res.headersSent) {
+      console.warn(`[server] Lookup timed out for ${masked}`);
+      res.status(504).json({ error: "Lookup timed out after 60s." });
+    }
+  }, REQUEST_TIMEOUT_MS);
+
+  try {
+    const result = await provider.lookup(phone);
+    if (!res.headersSent) {
+      clearTimeout(timeoutId);
+      const body       = buildResponse(source, result);
+      const httpStatus = HTTP_STATUS[result.status] ?? 500;
+      res.status(httpStatus).json(body);
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      clearTimeout(timeoutId);
+      console.error(`[server] Unhandled provider error: ${err.message}`);
+      res.status(500).json(
+        buildResponse(source, { status: "ERROR", data: null, evidence: null, message: err.message })
+      );
+    }
+  } finally {
+    lookupInFlight = false;
+  }
+});
+
+// ─── Start ────────────────────────────────────────────────────────────────────
+app.listen(PORT, HOST, () => {
+  console.log(`✅ truecaller-service listening on http://${HOST}:${PORT}`);
+  console.log(`   Session present: ${existsSync(STORAGE_STATE)}`);
+  console.log(`   Rate limit: ${MIN_INTERVAL_SECONDS}s between lookups, cap ${DAILY_CAP}/day`);
+  if (!existsSync(STORAGE_STATE)) {
+    console.warn("   ⚠️  No session found. Run:  node login.js");
+  }
+});
