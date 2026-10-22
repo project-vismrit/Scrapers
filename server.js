@@ -1,7 +1,8 @@
 // server.js — Express microservice entry point for phone lookups.
 //
 // Endpoints:
-//   POST /lookup/:source   — Perform a phone number lookup
+//   POST /lookup/:source   — Perform a phone number lookup via a single source
+//   POST /lookup/all       — Run ALL registered scrapers in parallel
 //   GET  /health           — Health check (no auth required)
 //
 // Start:  node server.js
@@ -15,7 +16,7 @@ import { existsSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
-import { getProvider } from "./providers/index.js";
+import { getProvider, getAllProviders, getAllProviderNames } from "./providers/index.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
@@ -67,11 +68,13 @@ function maskPhone(phone) {
 }
 
 // ─── Standard response shape ──────────────────────────────────────────────────
+// Each provider owns its own data fields — pass data through as-is.
+// (Truecaller: name/carrier/address/email  |  JustDial: name/phone/address)
 function buildResponse(source, result) {
   return {
     source,
     status:     result.status,
-    data:       result.data   ?? { name: null, carrier: null, address: null, email: null },
+    data:       result.data ?? null,
     evidence:   result.evidence ?? null,
     searchedAt: new Date().toISOString(),
     message:    result.message ?? null,
@@ -100,6 +103,114 @@ app.get("/health", (_req, res) => {
   });
 });
 
+// ── POST /lookup/all — run every registered scraper in parallel ──────────────
+app.post("/lookup/all", async (req, res) => {
+  // ── Auth ──────────────────────────────────────────────────────────────────
+  const apiKey = req.headers["x-api-key"];
+  if (!apiKey || apiKey !== SERVICE_API_KEY) {
+    return res.status(401).json({ error: "Unauthorized: invalid or missing x-api-key header." });
+  }
+
+  // ── Body validation ───────────────────────────────────────────────────────
+  const { phone: rawPhone, consentVerified } = req.body ?? {};
+
+  if (consentVerified !== true) {
+    return res.status(403).json({ error: "consentVerified must be true." });
+  }
+
+  const phone = sanitisePhone(rawPhone);
+  if (!phone) {
+    return res.status(400).json({
+      error:
+        "phone must be a 10-digit Indian mobile number (optionally prefixed with +91). " +
+        "Spaces and dashes are stripped automatically.",
+    });
+  }
+
+  // ── Concurrency guard (one at a time) ─────────────────────────────────────
+  if (lookupInFlight) {
+    return res.status(429).json({ error: "A lookup is already in progress. Try again shortly." });
+  }
+
+  // ── Interval guard ────────────────────────────────────────────────────────
+  if (lastLookupAt) {
+    const elapsedMs  = Date.now() - lastLookupAt.getTime();
+    const requiredMs = MIN_INTERVAL_SECONDS * 1000;
+    if (elapsedMs < requiredMs) {
+      const retryAfter = Math.ceil((requiredMs - elapsedMs) / 1000);
+      res.setHeader("Retry-After", retryAfter);
+      return res.status(429).json({
+        error: `Rate limited. Wait ${retryAfter}s before next lookup (MIN_INTERVAL_SECONDS=${MIN_INTERVAL_SECONDS}).`,
+      });
+    }
+  }
+
+  // ── Daily cap ─────────────────────────────────────────────────────────────
+  refreshDailyCounterIfNeeded();
+  if (lookupsToday >= DAILY_CAP) {
+    return res.status(429).json({
+      error: `Daily cap of ${DAILY_CAP} lookups reached. Resets at UTC midnight.`,
+    });
+  }
+
+  // ── Execute all lookups in parallel ────────────────────────────────────────
+  lookupInFlight = true;
+  lastLookupAt   = new Date();
+  lookupsToday  += 1;
+
+  const masked = maskPhone(phone);
+  const providers = getAllProviders();
+  const providerNames = Object.keys(providers);
+  console.info(`[server] ALL lookup for ${masked} — sources: ${providerNames.join(", ")}`);
+
+  // 90-second timeout for the combined lookup
+  const COMBINED_TIMEOUT = 90_000;
+  const timeoutId = setTimeout(() => {
+    if (!res.headersSent) {
+      console.warn(`[server] Combined lookup timed out for ${masked}`);
+      res.status(504).json({ error: "Combined lookup timed out after 90s." });
+    }
+  }, COMBINED_TIMEOUT);
+
+  try {
+    // Run every provider in parallel, catching per-provider errors
+    const settled = await Promise.allSettled(
+      providerNames.map(async (name) => {
+        const result = await providers[name].lookup(phone);
+        return { source: name, ...buildResponse(name, result) };
+      })
+    );
+
+    if (!res.headersSent) {
+      clearTimeout(timeoutId);
+
+      const results = settled.map((s, i) => {
+        if (s.status === "fulfilled") return s.value;
+        return buildResponse(providerNames[i], {
+          status: "ERROR",
+          data: null,
+          evidence: null,
+          message: s.reason?.message ?? "Unknown error",
+        });
+      });
+
+      res.json({
+        phone: masked,
+        searchedAt: new Date().toISOString(),
+        results,
+      });
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      clearTimeout(timeoutId);
+      console.error(`[server] Unhandled error in /lookup/all: ${err.message}`);
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    lookupInFlight = false;
+  }
+});
+
 // ── POST /lookup/:source ───────────────────────────────────────────────────────
 app.post("/lookup/:source", async (req, res) => {
   // ── Auth ──────────────────────────────────────────────────────────────────
@@ -112,7 +223,8 @@ app.post("/lookup/:source", async (req, res) => {
   const source   = req.params.source;
   const provider = getProvider(source);
   if (!provider) {
-    return res.status(404).json({ error: `Unknown source: "${source}". Available: truecaller` });
+    const available = getAllProviderNames().join(", ");
+    return res.status(404).json({ error: `Unknown source: "${source}". Available: ${available}` });
   }
 
   // ── Body validation ───────────────────────────────────────────────────────

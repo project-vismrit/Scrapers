@@ -261,10 +261,10 @@ export async function lookup(phone) {
       return { name, carrier, address, email };
     });
 
-    // ── Screenshot the page and return as base64 (never saved to disk) ───
+    // ── Screenshot only the result card element (cropped, smaller image) ──
     let evidence = null;
     try {
-      const imgBuffer = await page.screenshot({ fullPage: false });
+      const imgBuffer = await cardHandle.screenshot();
       evidence = {
         mimeType: "image/png",
         base64: imgBuffer.toString("base64"),
