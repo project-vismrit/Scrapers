@@ -10,8 +10,8 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
 
-const SECRETS_DIR   = join(__dirname, ".secrets");
-const STORAGE_STATE = join(SECRETS_DIR, "storageState.json");
+const SECRETS_DIR   = join(__dirname, "..", "..", ".secrets");
+const STORAGE_STATE = join(SECRETS_DIR, "storageState-truecaller.json");
 
 async function main() {
   // Make sure .secrets/ exists
