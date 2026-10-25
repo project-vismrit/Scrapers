@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "login": "node login.js"
+    "login:truecaller": "node providers/truecaller/truecaller-login.js",
+    "login:getcontact": "node providers/getcontact/getcontact-login.js"
   },
   "keywords": [],
   "author": "",

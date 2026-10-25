@@ -29,7 +29,15 @@ const MIN_INTERVAL_SECONDS = parseInt(process.env.MIN_INTERVAL_SECONDS ?? "60", 
 const DAILY_CAP            = parseInt(process.env.DAILY_CAP ?? "10", 10);
 const REQUEST_TIMEOUT_MS   = 60_000;
 
-const STORAGE_STATE = join(__dirname, ".secrets", "storageState.json");
+const SECRETS_DIR      = join(__dirname, ".secrets");
+const TC_STORAGE_STATE = existsSync(join(SECRETS_DIR, "storageState-truecaller.json"))
+  ? join(SECRETS_DIR, "storageState-truecaller.json")
+  : join(SECRETS_DIR, "storageState.json");
+const GC_STORAGE_STATE = existsSync(join(SECRETS_DIR, "storageState-getcontact.json"))
+  ? join(SECRETS_DIR, "storageState-getcontact.json")
+  : (existsSync(join(SECRETS_DIR, "storagestate-getcontact.json"))
+    ? join(SECRETS_DIR, "storagestate-getcontact.json")
+    : join(SECRETS_DIR, "storageState-getcontact.json"));
 
 if (!SERVICE_API_KEY) {
   console.error("❌ SERVICE_API_KEY env var is required. Copy .env.example → .env and fill it in.");
@@ -98,7 +106,11 @@ app.use(express.json());
 app.get("/health", (_req, res) => {
   refreshDailyCounterIfNeeded();
   res.json({
-    sessionPresent: existsSync(STORAGE_STATE),
+    sessions: {
+      truecaller: existsSync(TC_STORAGE_STATE),
+      getcontact: existsSync(GC_STORAGE_STATE),
+    },
+    sessionPresent: existsSync(TC_STORAGE_STATE) || existsSync(GC_STORAGE_STATE),
     lookupsToday,
   });
 });
@@ -308,10 +320,14 @@ app.post("/lookup/:source", async (req, res) => {
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 app.listen(PORT, HOST, () => {
-  console.log(`✅ truecaller-service listening on http://${HOST}:${PORT}`);
-  console.log(`   Session present: ${existsSync(STORAGE_STATE)}`);
+  console.log(`✅ Phone lookup service listening on http://${HOST}:${PORT}`);
+  console.log(`   Truecaller session present: ${existsSync(TC_STORAGE_STATE)}`);
+  console.log(`   Getcontact session present: ${existsSync(GC_STORAGE_STATE)}`);
   console.log(`   Rate limit: ${MIN_INTERVAL_SECONDS}s between lookups, cap ${DAILY_CAP}/day`);
-  if (!existsSync(STORAGE_STATE)) {
-    console.warn("   ⚠️  No session found. Run:  node login.js");
+  if (!existsSync(TC_STORAGE_STATE)) {
+    console.warn("   ⚠️  No Truecaller session found. Run:  npm run login:truecaller");
+  }
+  if (!existsSync(GC_STORAGE_STATE)) {
+    console.warn("   ⚠️  No Getcontact session found. Run:  npm run login:getcontact");
   }
 });

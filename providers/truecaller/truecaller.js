@@ -21,7 +21,10 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
 
-const STORAGE_STATE  = join(__dirname, "..", ".secrets", "storageState.json");
+const SECRETS_DIR    = join(__dirname, "..", "..", ".secrets");
+const STORAGE_STATE  = existsSync(join(SECRETS_DIR, "storageState-truecaller.json"))
+  ? join(SECRETS_DIR, "storageState-truecaller.json")
+  : join(SECRETS_DIR, "storageState.json");
 const RESULT_TIMEOUT = 20_000; // ms — wait for result card
 
 // ─── Blocker state ──────────────────────────────────────────────────────────
