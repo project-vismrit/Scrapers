@@ -98,6 +98,7 @@ export async function lookup(phone) {
     });
 
     if (isLoginState) {
+      console.warn(`[getcontact] ${masked} → SESSION_EXPIRED (login QR code detected). Re-run npm run login:getcontact.`);
       return {
         status: "SESSION_EXPIRED",
         data: null,
@@ -110,6 +111,7 @@ export async function lookup(phone) {
     const pageTitle = await page.title().catch(() => "");
     if (/403|429|unusual.activity|captcha|security.check|blocked/i.test(pageTitle)) {
       triggerBlock();
+      console.warn(`[getcontact] ${masked} → BLOCKED (CAPTCHA or rate limit detected)`);
       return {
         status: "BLOCKED",
         data: null,
@@ -186,6 +188,7 @@ export async function lookup(phone) {
 
     if (pageCheck === "BLOCKED") {
       triggerBlock();
+      console.warn(`[getcontact] ${masked} → BLOCKED (page content flagged)`);
       return {
         status: "BLOCKED",
         data: null,
@@ -195,6 +198,7 @@ export async function lookup(phone) {
     }
 
     if (pageCheck === "NOT_FOUND") {
+      console.info(`[getcontact] ${masked} → NOT_FOUND`);
       return {
         status: "NOT_FOUND",
         data: { name: null, sim: null },
@@ -231,7 +235,7 @@ export async function lookup(phone) {
     }
 
     // ── Extract Name and SIM info ──────────────────────────────────────────
-    const extracted = await page.evaluate(() => {
+    const extracted = await page.evaluate((targetPhone) => {
       function clean(str) {
         return str ? str.trim().replace(/\s+/g, " ") : null;
       }
@@ -279,10 +283,49 @@ export async function lookup(phone) {
         if (name) break;
       }
 
-      // 2. SIM / OPERATOR EXTRACTION
+      // 2. SIM / OPERATOR EXTRACTION (Only the carrier/SIM name)
       let sim = null;
-      const simKeywords = ["airtel", "jio", "vodafone", "vi", "bsnl", "mtnl", "idea", "telecom", "cellular", "operator", "sim", "carrier"];
-      const simSelectors = [
+      const simKeywords = [
+        "airtel", "jio", "vodafone", "vi", "bsnl", "mtnl", "idea",
+        "telecom", "cellular", "operator", "sim", "carrier",
+      ];
+
+      function sanitizeSim(raw) {
+        if (!raw) return null;
+
+        // Split lines in case multiple text nodes were concatenated
+        const lines = raw.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+        let candidate = null;
+        for (const l of lines) {
+          const lower = l.toLowerCase();
+          if (simKeywords.some((k) => lower.includes(k)) && !lower.includes("getcontact") && !lower.includes("search")) {
+            candidate = l;
+            break;
+          }
+        }
+        if (!candidate) candidate = raw;
+
+        // Strip the person's name if repeated in the same element
+        if (name && name.trim().length >= 2) {
+          const escapedName = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          candidate = candidate.replace(new RegExp(escapedName, "gi"), "");
+        }
+
+        // Strip phone numbers (+91..., 10+ digits, targetPhone)
+        candidate = candidate.replace(/\+?\d[\d\s\-]{7,}\d/g, "");
+        if (targetPhone) {
+          candidate = candidate.replace(new RegExp(targetPhone, "g"), "");
+        }
+
+        // Strip leading/trailing delimiters (dashes, bullets, colons, pipes, commas)
+        candidate = candidate.replace(/^[\s\-\|•·:,]+|[\s\-\|•·:,]+$/g, "").trim();
+        candidate = candidate.replace(/\s+/g, " ");
+
+        return candidate && candidate.length >= 2 ? candidate : null;
+      }
+
+      // Check specific carrier selectors first
+      const specificSelectors = [
         ".carrier",
         ".operator",
         ".sim",
@@ -291,29 +334,44 @@ export async function lookup(phone) {
         "[class*='carrier']",
         "[class*='operator']",
         "[class*='sim']",
-        "p",
-        "span",
-        "div",
       ];
 
-      for (const sel of simSelectors) {
+      for (const sel of specificSelectors) {
         const els = root.querySelectorAll(sel);
         for (const el of els) {
-          const t = clean(el.innerText);
-          if (t && t.length < 50) {
-            const lower = t.toLowerCase();
-            const matched = simKeywords.some((k) => lower.includes(k));
-            if (matched && !lower.includes("getcontact") && !lower.includes("search")) {
-              sim = t;
-              break;
-            }
+          const cleaned = sanitizeSim(clean(el.innerText));
+          if (cleaned) {
+            sim = cleaned;
+            break;
           }
         }
         if (sim) break;
       }
 
+      // Fallback: check general text containers (span, p, div)
+      if (!sim) {
+        const fallbackSelectors = ["span", "p", "div"];
+        for (const sel of fallbackSelectors) {
+          const els = root.querySelectorAll(sel);
+          for (const el of els) {
+            const t = clean(el.innerText);
+            if (t && t.length < 80) {
+              const lower = t.toLowerCase();
+              if (simKeywords.some((k) => lower.includes(k)) && !lower.includes("getcontact") && !lower.includes("search")) {
+                const cleaned = sanitizeSim(t);
+                if (cleaned) {
+                  sim = cleaned;
+                  break;
+                }
+              }
+            }
+          }
+          if (sim) break;
+        }
+      }
+
       return { name, sim };
-    });
+    }, phone);
 
     if (!extracted.name && !extracted.sim) {
       // Check if page truly had no results
@@ -349,9 +407,10 @@ export async function lookup(phone) {
       console.warn(`[getcontact] Screenshot failed: ${screenshotErr.message}`);
     }
 
-    console.info(`[getcontact] ${masked} → FOUND (name: ${extracted.name || "null"}, sim: ${extracted.sim || "null"})`);
+    const status = extracted.name ? "FOUND" : "NOT_FOUND";
+    console.info(`[getcontact] ${masked} → ${status}`);
     return {
-      status: extracted.name ? "FOUND" : "NOT_FOUND",
+      status,
       data: {
         name: extracted.name,
         sim:  extracted.sim,

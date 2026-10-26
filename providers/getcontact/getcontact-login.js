@@ -48,24 +48,99 @@ async function main() {
   });
 
   console.log("⏳ Waiting for you to scan the QR code and complete login...");
-  console.log("   👉 After you scan the QR code with your phone and see your dashboard/search page,");
-  console.log("   👉 return to this terminal and press [ENTER] to save the session.\n");
+  console.log("   👉 Option 1: In the browser window, click the blue floating '💾 Save & Finish Login' button.");
+  console.log("   👉 Option 2: The script will auto-detect once your dashboard/search bar appears.");
+  console.log("   👉 Option 3: Type 'done' or 'save' in this terminal and press Enter.\n");
 
-  // Wait for user to press ENTER in the terminal
+  // Helper to inject a floating button into the browser page
+  async function injectHelperButton() {
+    try {
+      await page.evaluate(() => {
+        if (document.getElementById("gtc-login-btn")) return;
+        const btn = document.createElement("button");
+        btn.id = "gtc-login-btn";
+        btn.innerText = "💾 Save & Finish Login";
+        btn.style.position = "fixed";
+        btn.style.top = "16px";
+        btn.style.right = "16px";
+        btn.style.zIndex = "99999999";
+        btn.style.padding = "12px 20px";
+        btn.style.backgroundColor = "#2563eb";
+        btn.style.color = "#ffffff";
+        btn.style.fontSize = "15px";
+        btn.style.fontWeight = "bold";
+        btn.style.border = "2px solid #ffffff";
+        btn.style.borderRadius = "8px";
+        btn.style.cursor = "pointer";
+        btn.style.boxShadow = "0 4px 12px rgba(0,0,0,0.3)";
+        btn.onclick = () => {
+          btn.innerText = "⏳ Saving session...";
+          btn.style.backgroundColor = "#16a34a";
+          window.__gtcLoginDone = true;
+        };
+        document.body.appendChild(btn);
+      });
+    } catch {}
+  }
+
+  // Inject helper button on navigation / DOM ready
+  await injectHelperButton();
+  page.on("domcontentloaded", () => injectHelperButton().catch(() => {}));
+
+  let isDone = false;
+
+  // Terminal input listener (requires typing 'done', 'save', 'y', or 'ok')
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
   });
 
-  await new Promise((resolve) => {
-    rl.question("👉 Press [ENTER] here once you are logged in: ", () => {
+  rl.on("line", (line) => {
+    const text = line.trim().toLowerCase();
+    if (["done", "save", "y", "yes", "ok"].includes(text)) {
+      isDone = true;
       rl.close();
-      resolve();
-    });
+    }
   });
 
-  console.log("\n💾 Saving session state...");
-  // Allow 2 seconds for any pending storage operations
+  // Polling loop
+  const maxWaitMs = 300_000; // 5 minutes
+  const startTime = Date.now();
+
+  while (!isDone && Date.now() - startTime < maxWaitMs) {
+    if (page.isClosed()) break;
+
+    // Check if user clicked the in-page button
+    const clicked = await page.evaluate(() => !!window.__gtcLoginDone).catch(() => false);
+    if (clicked) {
+      console.log("\n🔘 'Save & Finish Login' clicked in browser!");
+      isDone = true;
+      break;
+    }
+
+    // Check for auto-detection: search input or profile container appears and QR code is absent
+    const autoDetected = await page.evaluate(() => {
+      const hasQr = !!document.querySelector(".qrcode img[src*='qr'], .qrcode canvas, [class*='qr'] img");
+      const hasSearch = !!document.querySelector(
+        "input[type='search'], input[type='tel'], input.search-input, .profile-detail, .box-profile, .user-detail"
+      );
+      const isLoginClass = document.body && document.body.classList.contains("login-page");
+      return !hasQr && !isLoginClass && hasSearch;
+    }).catch(() => false);
+
+    if (autoDetected) {
+      console.log("\n🎯 Auto-detected active dashboard / search page in browser!");
+      isDone = true;
+      break;
+    }
+
+    await injectHelperButton();
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  rl.close();
+
+  console.log("💾 Saving session state...");
   await page.waitForTimeout(2000);
 
   const state = await context.storageState();
@@ -75,7 +150,7 @@ async function main() {
   console.log(`✅ Saved Getcontact storageState with ${cookieCount} cookies → ${STORAGE_STATE}`);
   console.log("🎉 Getcontact Login complete! Ready to use for searches.\n");
 
-  await browser.close();
+  await browser.close().catch(() => {});
 }
 
 main().catch((err) => {
